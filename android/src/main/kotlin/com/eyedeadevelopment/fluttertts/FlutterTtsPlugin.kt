@@ -54,6 +54,10 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
     private var isPaused: Boolean = false
     private var queueMode: Int = TextToSpeech.QUEUE_FLUSH
     private var ttsStatus: Int? = null
+    private val languageLock = Any()
+
+    @Volatile
+    private var languageChosen = false
     private var selectedEngine: String? = null
     private var engineResult: Result? = null
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
@@ -214,6 +218,34 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
         }
     }
 
+    /**
+     * Sets the engine's default voice language once it connects.
+     *
+     * Runs off the main thread: these are blocking calls into the TTS
+     * service, which loads the voice, and they took ~240 ms on a low-end
+     * phone, on the UI thread, every time the app started. Skipped if the
+     * app already chose a language or a voice, so it never overrides it.
+     */
+    private fun applyDefaultLanguage() {
+        val engine = tts ?: return
+        Thread {
+            try {
+                val locale: Locale = engine.defaultVoice.locale
+                if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+                    synchronized(languageLock) {
+                        if (!languageChosen) {
+                            engine.language = locale
+                        }
+                    }
+                }
+            } catch (e: NullPointerException) {
+                Log.e(tag, "getDefaultLocale: " + e.message)
+            } catch (e: IllegalArgumentException) {
+                Log.e(tag, "getDefaultLocale: " + e.message)
+            }
+        }.start()
+    }
+
     private val onInitListenerWithCallback: TextToSpeech.OnInitListener =
         TextToSpeech.OnInitListener { status ->
             // Handle pending method calls (sent while TTS was initializing)
@@ -227,16 +259,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
 
             if (status == TextToSpeech.SUCCESS) {
                 tts!!.setOnUtteranceProgressListener(utteranceProgressListener)
-                try {
-                    val locale: Locale = tts!!.defaultVoice.locale
-                    if (isLanguageAvailable(locale)) {
-                        tts!!.language = locale
-                    }
-                } catch (e: NullPointerException) {
-                    Log.e(tag, "getDefaultLocale: " + e.message)
-                } catch (e: IllegalArgumentException) {
-                    Log.e(tag, "getDefaultLocale: " + e.message)
-                }
+                applyDefaultLanguage()
 
                 engineResult!!.success(1)
             } else {
@@ -258,16 +281,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
 
             if (status == TextToSpeech.SUCCESS) {
                 tts!!.setOnUtteranceProgressListener(utteranceProgressListener)
-                try {
-                    val locale: Locale = tts!!.defaultVoice.locale
-                    if (isLanguageAvailable(locale)) {
-                        tts!!.language = locale
-                    }
-                } catch (e: NullPointerException) {
-                    Log.e(tag, "getDefaultLocale: " + e.message)
-                } catch (e: IllegalArgumentException) {
-                    Log.e(tag, "getDefaultLocale: " + e.message)
-                }
+                applyDefaultLanguage()
             } else {
                 Log.e(tag, "Failed to initialize TextToSpeech with status: $status")
             }
@@ -384,6 +398,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
 
             "setEngine" -> {
                 val engine: String = call.arguments.toString()
+                languageChosen = false
                 setEngine(engine, result)
             }
 
@@ -406,6 +421,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
             }
 
             "setLanguage" -> {
+                languageChosen = true
                 val language: String = call.arguments.toString()
                 setLanguage(language, result)
             }
@@ -417,11 +433,15 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
             "getDefaultEngine" -> getDefaultEngine(result)
             "getDefaultVoice" -> getDefaultVoice(result)
             "setVoice" -> {
+                languageChosen = true
                 val voice: HashMap<String?, String>? = call.arguments()
                 setVoice(voice!!, result)
             }
 
-            "clearVoice" -> clearVoice(result)
+            "clearVoice" -> {
+                languageChosen = true
+                clearVoice(result)
+            }
 
             "isLanguageAvailable" -> {
                 val language: String = call.arguments.toString()
