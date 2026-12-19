@@ -63,6 +63,9 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private val focusedUtterances = mutableSetOf<String>()
+    private var focusHeld = false
+    private var navigationAudio = false
 
     companion object {
         private const val SILENCE_PREFIX = "SIL_"
@@ -129,7 +132,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                 lastProgress = 0
                 pauseText = null
                 utterances.remove(utteranceId)
-                releaseAudioFocus()
+                releaseAudioFocus(utteranceId)
             }
 
             override fun onStop(utteranceId: String, interrupted: Boolean) {
@@ -145,7 +148,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                 } else {
                     invokeMethod("speak.onCancel", true)
                 }
-                releaseAudioFocus()
+                releaseAudioFocus(utteranceId)
             }
 
             private fun onProgress(utteranceId: String?, startAt: Int, endAt: Int) {
@@ -183,7 +186,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                     }
                     invokeMethod("speak.onError", "Error from TextToSpeech (speak)")
                 }
-                releaseAudioFocus()
+                releaseAudioFocus(utteranceId)
             }
 
             override fun onError(utteranceId: String, errorCode: Int) {
@@ -199,6 +202,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                     }
                     invokeMethod("speak.onError", "Error from TextToSpeech (speak) - $errorCode")
                 }
+                releaseAudioFocus(utteranceId)
             }
         }
 
@@ -686,7 +690,7 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
         utterances[uuid] = text
         return if (ismServiceConnectionUsable(tts)) {
             if(focus){
-                requestAudioFocus()
+                requestAudioFocus(uuid)
             }
 
             if (silencems > 0) {
@@ -710,6 +714,9 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
         if (awaitSynthCompletion) synth = false
         if (awaitSpeakCompletion) speaking = false
         tts!!.stop()
+        // Cortar suelta el foco aunque el motor no avise por cada frase
+        // encolada: si no, la música queda baja.
+        abandonAudioFocus()
     }
 
     private val maxSpeechInputLength: Int
@@ -809,26 +816,67 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             tts!!.setAudioAttributes(audioAttributes)
+            navigationAudio = true
         }
     }
 
-    private fun requestAudioFocus() {
-        audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-
+    /**
+     * Toma el foco para la frase [utteranceId] y lo tiene mientras quede
+     * alguna frase con foco por terminar. **Un solo pedido para todas**:
+     * antes cada frase creaba el suyo y pisaba al anterior, así que con dos
+     * encoladas el primero no se soltaba nunca y la música quedaba baja
+     * hasta cerrar la app (EasyBondi, 19-12).
+     */
+    private fun requestAudioFocus(utteranceId: String) {
+        synchronized(focusedUtterances) {
+            focusedUtterances.add(utteranceId)
+            if (focusHeld) return
+            focusHeld = true
+        }
+        val manager = context?.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager = manager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setOnAudioFocusChangeListener { /* opcional para monitorar mudanças de foco */ }
-                .build()
-            audioManager?.requestAudioFocus(audioFocusRequest!!)
+            val builder = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setOnAudioFocusChangeListener { }
+            if (navigationAudio) {
+                // El mismo uso que la voz: así el sistema la trata como
+                // indicaciones de navegación y baja la música en serio.
+                builder.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+            }
+            val request = builder.build()
+            audioFocusRequest = request
+            manager.requestAudioFocus(request)
         } else {
-            audioManager?.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            @Suppress("DEPRECATION")
+            manager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
         }
     }
 
-    private fun releaseAudioFocus() {
+    /** La frase [utteranceId] terminó: sin ninguna más con foco, se suelta. */
+    private fun releaseAudioFocus(utteranceId: String) {
+        synchronized(focusedUtterances) {
+            focusedUtterances.remove(utteranceId)
+            if (focusedUtterances.isNotEmpty()) return
+        }
+        abandonAudioFocus()
+    }
+
+    private fun abandonAudioFocus() {
+        synchronized(focusedUtterances) {
+            focusedUtterances.clear()
+            if (!focusHeld) return
+            focusHeld = false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+            audioFocusRequest = null
         } else {
+            @Suppress("DEPRECATION")
             audioManager?.abandonAudioFocus(null)
         }
     }
